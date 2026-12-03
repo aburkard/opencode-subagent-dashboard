@@ -1,31 +1,47 @@
 import { Show, createEffect, createMemo } from "solid-js"
 import type { MountedSession, SetupContext } from "@opencode/plugin/gui"
-import { formatCost, formatElapsed, formatTokens, reasoningBlocks, type Row } from "./model.js"
+import { formatCost, formatElapsed, formatTokens, reasoningBlocks, type Row, type TreeScope } from "./model.js"
 import type { definition } from "./definition.js"
 import { ReasonBlocks, TokenChip } from "./bits.js"
 
-/** What a row needs from the panel: the plugin context, its session, the tick and the list's ref and toggle handlers. */
+/** What a row needs from the panel: context, current session, scope, clock, and handlers. */
 export type RowUi = {
   ctx: SetupContext<typeof definition>
   readonly session: MountedSession
+  scope: () => TreeScope
   now: () => number
   trackRow: (el: HTMLButtonElement, id: string, where: "list" | "detail") => void
   toggleOutput: (id: string) => void
+  toggleCollapse: (id: string, currentlyCollapsed: boolean) => void
+  openChat: (id: string) => void
 }
 
 function rowTime(row: Row, now: number): string {
-  // Running wins: a resumed session keeps a stale `time.idle`, and its elapsed time must not freeze.
   if (row.status === "running" && row.busyAt !== undefined) return formatElapsed(now - row.busyAt)
   if (row.endedAt !== undefined && row.busyAt !== undefined) return formatElapsed(row.endedAt - row.busyAt)
-  return "—"
+  return ""
 }
 
 function rowCost(row: Row): string {
   return row.status === "running" && row.cost === 0 ? "—" : formatCost(row.cost)
 }
 
-/** The three token buckets of a row plus their total. A run with nothing used yet shows one dash instead. */
-function tokenGroups(ctx: RowUi["ctx"], row: Row) {
+function statusKey(row: Row): string {
+  if (row.needsAttention) return "attention"
+  return row.status
+}
+
+function dotClass(row: Row): string {
+  if (row.needsAttention) return "sd-dot sd-dot-attention"
+  if (row.status === "running") return "sd-dot sd-dot-running"
+  if (row.status === "failed") return "sd-dot sd-dot-failed"
+  if (row.status === "interrupted") return "sd-dot sd-dot-interrupted"
+  if (row.status === "succeeded" && !row.isRoot) return "sd-dot sd-dot-succeeded"
+  return "sd-dot sd-dot-idle"
+}
+
+/** Token breakdown used for tooltips and the inline detail header. */
+export function tokenGroups(ctx: RowUi["ctx"], row: Row) {
   const tokens = row.tokens
   const cache = tokens.cacheRead + tokens.cacheWrite
   const total = tokens.input + tokens.output + cache
@@ -37,6 +53,7 @@ function tokenGroups(ctx: RowUi["ctx"], row: Row) {
   const sum = formatTokens(total)
   return {
     dash: empty && (row.status === "running" || row.pending),
+    empty,
     input,
     output,
     cacheRead,
@@ -51,56 +68,34 @@ function tokenGroups(ctx: RowUi["ctx"], row: Row) {
   }
 }
 
-// Shared by the list and the detail header: the row toggles the detail, the trailing button opens the chat.
-export function rowLine(ui: RowUi, row: () => Row, where: "list" | "detail") {
+export function detailHeader(ui: RowUi, row: () => Row) {
   const { ctx } = ui
   const groups = createMemo(() => tokenGroups(ctx, row()))
+  const elapsed = createMemo(() => rowTime(row(), ui.now()) || "—")
+
   return (
-    <div class="sd-rowline">
-      <button
-        type="button"
-        class="sd-row"
-        ref={(el) => ui.trackRow(el, row().id, where)}
-        aria-expanded={where === "detail"}
-        classList={{
-          "sd-muted": row().missing,
-          "sd-pending": row().pending,
-          "sd-deep": row().depth > 0,
-        }}
-        style={{ "padding-left": `${8 + row().depth * 14}px` }}
-        disabled={row().missing && where !== "detail"}
-        aria-hidden={row().ellipsis ? "true" : undefined}
-        aria-label={
-          row().ellipsis
-            ? undefined
-            : `${row().agent ?? "—"} · ${row().title} · ${ctx.t(`status.${row().status}`)} · ${groups().aria}`
-        }
-        onClick={() => {
-          if (row().ellipsis) return
-          ui.toggleOutput(row().id)
-        }}
-      >
-        <Show when={!row().ellipsis} fallback={<span class="sd-title">…</span>}>
-          <span class={`sd-dot sd-dot-${row().status}`} />
-          <span class="sd-agent">{row().agent ?? "—"}</span>
-          {/* The full title stays in the row's aria-label; the visible one only ellipsizes. */}
+    <div class="sd-detail-head">
+      <div class="sd-rowline">
+        <ctx.ui.Tooltip value={ctx.t("row.back")}>
+          <ctx.ui.IconButton
+            class="sd-back"
+            icon="arrow-left"
+            size="small"
+            variant="ghost-muted"
+            label={ctx.t("row.back")}
+            onClick={() => ui.toggleOutput(row().id)}
+          />
+        </ctx.ui.Tooltip>
+        <button
+          type="button"
+          class="sd-row sd-row-detail"
+          ref={(el) => ui.trackRow(el, row().id, "detail")}
+          aria-expanded={true}
+          onClick={() => ui.toggleOutput(row().id)}
+        >
+          <span class={dotClass(row())} />
           <span class="sd-title">{row().title}</span>
-          <span class="sd-meta">
-            <Show when={!groups().dash} fallback={<span class="sd-tok">—</span>}>
-              <TokenChip icon="↑" label={groups().inputAria} text={groups().input} />
-              <TokenChip icon="↓" label={groups().outputAria} text={groups().output} />
-              <TokenChip icon="R" label={groups().cacheReadAria} text={groups().cacheRead} />
-              <TokenChip icon="W" label={groups().cacheWriteAria} text={groups().cacheWrite} />
-              <span class="sd-num" role="img" aria-label={groups().totalAria}>
-                {groups().total}
-              </span>
-              <span class="sd-num">{rowCost(row())}</span>
-              <span class="sd-num sd-time">{rowTime(row(), ui.now())}</span>
-            </Show>
-          </span>
-        </Show>
-      </button>
-      <Show when={!row().ellipsis}>
+        </button>
         <ctx.ui.Tooltip value={ctx.t("row.openChat")}>
           <ctx.ui.IconButton
             class="sd-open"
@@ -111,24 +106,193 @@ export function rowLine(ui: RowUi, row: () => Row, where: "list" | "detail") {
             disabled={row().missing}
             onClick={(event) => {
               event.stopPropagation()
-              ctx.tabs.open({ server: ui.session.server.id, id: row().id }, { focus: true })
+              ui.openChat(row().id)
             }}
           />
         </ctx.ui.Tooltip>
+      </div>
+      <div class="sd-detail-meta">
+        <Show when={row().agent}>
+          <span class="sd-agent">{row().agent}</span>
+        </Show>
+        <span class="sd-num">{elapsed()}</span>
+        <Show when={!groups().empty}>
+          <span class="sd-meta-sep">·</span>
+          <TokenChip icon="↑" label={groups().inputAria} text={groups().input} />
+          <TokenChip icon="↓" label={groups().outputAria} text={groups().output} />
+          <TokenChip icon="R" label={groups().cacheReadAria} text={groups().cacheRead} />
+          <TokenChip icon="W" label={groups().cacheWriteAria} text={groups().cacheWrite} />
+          <span class="sd-num">{groups().total}</span>
+          <span class="sd-meta-sep">·</span>
+          <span class="sd-num">{rowCost(row())}</span>
+        </Show>
+      </div>
+    </div>
+  )
+}
+
+export function rowLine(ui: RowUi, row: () => Row, where: "list" | "detail") {
+  if (where === "detail") return detailHeader(ui, row)
+
+  const { ctx } = ui
+  const groups = createMemo(() => tokenGroups(ctx, row()))
+  const hasChildren = createMemo(() => (row().childCount ?? 0) > 0)
+  const isCurrent = createMemo(() => row().id === ui.session.id)
+  const elapsed = createMemo(() => rowTime(row(), ui.now()))
+  const tooltipText = createMemo(() => {
+    const r = row()
+    const parts = [r.title]
+    if (r.agent && !r.isRoot) parts.push(r.agent)
+    parts.push(ctx.t(`status.${statusKey(r)}`))
+    if (elapsed()) parts.push(elapsed())
+    if (!groups().empty) parts.push(`${groups().total} · ${rowCost(r)}`)
+    return parts.join(" · ")
+  })
+
+  const onRowClick = () => {
+    const r = row()
+    if (r.ellipsis) return
+    if (ui.scope() === "all") {
+      if (r.id === ui.session.id && !r.isRoot) {
+        ui.toggleOutput(r.id)
+      } else {
+        ui.openChat(r.id)
+      }
+      return
+    }
+    // "This chat" mode: clicking the root jumps back to it; clicking a subagent peeks its transcript inline.
+    if (r.isRoot) {
+      if (r.id !== ui.session.id) ui.openChat(r.id)
+      return
+    }
+    ui.toggleOutput(r.id)
+  }
+
+  return (
+    <div
+      class="sd-rowline"
+      classList={{
+        "sd-current": isCurrent(),
+        "sd-is-root": Boolean(row().isRoot),
+      }}
+      style={{ "padding-left": `${6 + row().depth * 14}px` }}
+    >
+      <Show
+        when={hasChildren() && !row().ellipsis}
+        fallback={<span class="sd-chevron-spacer" aria-hidden="true" />}
+      >
+        <button
+          type="button"
+          class="sd-chevron"
+          aria-label={ctx.t("row.toggleBranch")}
+          aria-expanded={!row().collapsed}
+          onClick={(event) => {
+            event.stopPropagation()
+            ui.toggleCollapse(row().id, Boolean(row().collapsed))
+          }}
+        >
+          <ctx.ui.Icon name={row().collapsed ? "chevron-right" : "chevron-down"} size="small" />
+        </button>
+      </Show>
+
+      <button
+        type="button"
+        class="sd-row"
+        ref={(el) => ui.trackRow(el, row().id, "list")}
+        title={row().ellipsis ? undefined : tooltipText()}
+        classList={{
+          "sd-muted": row().missing,
+          "sd-pending": row().pending,
+          "sd-deep": row().depth > 0,
+        }}
+        disabled={row().missing}
+        aria-hidden={row().ellipsis ? "true" : undefined}
+        aria-current={isCurrent() ? "page" : undefined}
+        aria-label={row().ellipsis ? undefined : tooltipText()}
+        onClick={onRowClick}
+      >
+        <Show when={!row().ellipsis} fallback={<span class="sd-title">…</span>}>
+          <span class={dotClass(row())} />
+          <span class="sd-title">{row().title}</span>
+          <span class="sd-right">
+            <Show when={hasChildren()}>
+              <span
+                class="sd-branch-badge"
+                classList={{
+                  "sd-branch-running": (row().runningChildren ?? 0) > 0,
+                  "sd-branch-attention": Boolean(row().attentionChildren),
+                }}
+              >
+                <ctx.ui.Icon name="fork" size="small" />
+                <span>{row().childCount}</span>
+              </span>
+            </Show>
+            <Show when={!hasChildren() && !row().isRoot}>
+              <Show
+                when={row().status === "running" && elapsed()}
+                fallback={
+                  <Show when={row().agent}>
+                    <span class="sd-agent">{row().agent}</span>
+                  </Show>
+                }
+              >
+                <span class="sd-num sd-time">{elapsed()}</span>
+              </Show>
+            </Show>
+          </span>
+        </Show>
+      </button>
+
+      <Show when={!row().ellipsis && !row().missing}>
+        <Show
+          when={ui.scope() === "all"}
+          fallback={
+            <Show when={!row().isRoot || row().id !== ui.session.id}>
+              <ctx.ui.Tooltip value={ctx.t("row.openChat")}>
+                <ctx.ui.IconButton
+                  class="sd-action"
+                  icon="square-arrow-top-right"
+                  size="small"
+                  variant="ghost-muted"
+                  label={ctx.t("row.openChat")}
+                  onClick={(event) => {
+                    event.stopPropagation()
+                    ui.openChat(row().id)
+                  }}
+                />
+              </ctx.ui.Tooltip>
+            </Show>
+          }
+        >
+          <Show when={!row().isRoot}>
+            <ctx.ui.Tooltip value={ctx.t("row.peek")}>
+              <ctx.ui.IconButton
+                class="sd-action"
+                icon="eye"
+                size="small"
+                variant="ghost-muted"
+                label={ctx.t("row.peek")}
+                onClick={(event) => {
+                  event.stopPropagation()
+                  ui.toggleOutput(row().id)
+                }}
+              />
+            </ctx.ui.Tooltip>
+          </Show>
+        </Show>
       </Show>
     </div>
   )
 }
 
 export function rowView(ui: RowUi, row: () => Row) {
-  const messages = createMemo(() => ui.session.server.data.session.message.list(row().id))
-  const blocks = createMemo(() => reasoningBlocks(messages()).slice(-5))
-  // One guarded sync on the first running render: the inline panel is read-only, so a failure stays silent
-  // (the detail tab owns error reporting).
+  const showInlineReasoning = () => ui.scope() === "chat" && !row().isRoot && row().status === "running"
+  const messages = createMemo(() => (showInlineReasoning() ? ui.session.server.data.session.message.list(row().id) : []))
+  const blocks = createMemo(() => (showInlineReasoning() ? reasoningBlocks(messages()).slice(-3) : []))
+
   let synced = false
   createEffect(() => {
-    // A pending stub is not in the client store yet: its sync would reject and burn the one attempt.
-    if (row().pending || row().status !== "running" || synced) return
+    if (!showInlineReasoning() || row().pending || synced) return
     if (messages().length > 0) {
       synced = true
       return
@@ -136,11 +300,12 @@ export function rowView(ui: RowUi, row: () => Row) {
     synced = true
     void ui.session.server.data.session.message.sync(row().id).catch(() => {})
   })
+
   return (
     <div class="sd-item">
       {rowLine(ui, row, "list")}
-      <Show when={row().status === "running" && blocks().length > 0}>
-        <div class="sd-reason" style={{ "margin-left": `${20 + row().depth * 14}px` }}>
+      <Show when={showInlineReasoning() && blocks().length > 0}>
+        <div class="sd-reason" style={{ "margin-left": `${26 + row().depth * 14}px` }}>
           <ReasonBlocks blocks={blocks} />
         </div>
       </Show>

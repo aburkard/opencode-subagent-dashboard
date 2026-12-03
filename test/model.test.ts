@@ -1,12 +1,16 @@
 import { describe, expect, it } from "vitest"
 import {
+  buildFamilyRows,
+  buildSessionForest,
   buildTree,
+  filterTreeRows,
   formatCost,
   formatElapsed,
   formatTokens,
   lastAssistantText,
   mergeBackground,
   reasoningBlocks,
+  resolveRootID,
   sortRows,
   userPromptText,
   visibleRows,
@@ -350,5 +354,83 @@ describe("userPromptText", () => {
 
   it("returns undefined when no user message has text", () => {
     expect(userPromptText([user("   "), assistant([text("answer")])])).toBeUndefined()
+  })
+})
+
+describe("session forest and tree collapse", () => {
+  it("climbs parentID and fork.sessionID to resolve the root session", () => {
+    const infos = [
+      info({ id: "root" }),
+      info({ id: "child", parentID: "root" }),
+      info({ id: "grandchild", parentID: "child" }),
+      info({ id: "forked", fork: { sessionID: "child", boundary: {} as never } }),
+    ]
+    expect(resolveRootID(infos, "grandchild")).toBe("root")
+    expect(resolveRootID(infos, "forked")).toBe("root")
+    expect(resolveRootID(infos, "root")).toBe("root")
+  })
+
+  it("nests subagents and forks under unarchived root chats and sorts running trees first", () => {
+    const infos = [
+      info({ id: "idle-new", title: "Idle newer", time: { created: 100, updated: 9_000 } }),
+      info({ id: "archived", title: "Old archived", time: { created: 100, updated: 10_000, archived: 10_000 } }),
+      info({ id: "live-root", title: "🔥 Live work", time: { created: 100, updated: 500 } }),
+      info({ id: "sub-a", parentID: "live-root", title: "Explore", time: { created: 200, updated: 600 } }),
+      info({ id: "sub-b", parentID: "sub-a", title: "Nested", time: { created: 300, updated: 700 } }),
+      info({ id: "fork-c", fork: { sessionID: "live-root", boundary: {} as never }, title: "Forked branch", time: { created: 250, updated: 650 } }),
+    ]
+    const forest = buildSessionForest(infos, deps({ status: (id) => (id === "sub-b" ? "running" : "idle") }))
+    expect(forest.map((r) => [r.id, r.depth, r.childCount, r.runningChildren])).toEqual([
+      ["live-root", 0, 3, 1],
+      ["fork-c", 1, 0, 0],
+      ["sub-a", 1, 1, 1],
+      ["sub-b", 2, 0, 0],
+      ["idle-new", 0, 0, 0],
+    ])
+  })
+
+  it("keeps family tree intact when currently viewing a nested subagent", () => {
+    const infos = [
+      info({ id: "root", title: "🔧 Root task" }),
+      info({ id: "c1", parentID: "root", title: "Child 1" }),
+      info({ id: "c2", parentID: "c1", title: "Grandchild" }),
+    ]
+    const fam = buildFamilyRows(data(infos, { running: ["c2"] }), { id: "c2", background: [] })
+    expect(fam.rootID).toBe("root")
+    expect(fam.rows.map((r) => [r.id, r.depth, r.isRoot])).toEqual([
+      ["root", 0, true],
+      ["c1", 1, false],
+      ["c2", 2, false],
+    ])
+  })
+
+  it("collapses non-auto-expanded roots and keeps parent ancestors when activeOnly is enabled", () => {
+    const infos = [
+      info({ id: "r1", title: "Root 1", time: { created: 100, updated: 2_000 } }),
+      info({ id: "c1", parentID: "r1", title: "Running child", time: { created: 200, updated: 2_100 } }),
+      info({ id: "r2", title: "Root 2", time: { created: 100, updated: 1_000 } }),
+      info({ id: "c2", parentID: "r2", title: "Idle child", time: { created: 200, updated: 1_100 } }),
+    ]
+    const forest = buildSessionForest(infos, deps({ status: (id) => (id === "c1" ? "running" : "idle") }))
+
+    const collapsedView = filterTreeRows(forest, {
+      activeOnly: false,
+      collapsed: new Map(),
+      autoExpandedRoots: new Set(["r1"]),
+      defaultCollapseRoots: true,
+    })
+    expect(collapsedView.map((r) => [r.id, r.collapsed])).toEqual([
+      ["r1", false],
+      ["c1", false],
+      ["r2", true],
+    ])
+
+    const activeView = filterTreeRows(forest, {
+      activeOnly: true,
+      collapsed: new Map(),
+      autoExpandedRoots: new Set(["r1"]),
+      defaultCollapseRoots: true,
+    })
+    expect(activeView.map((r) => r.id)).toEqual(["r1", "c1"])
   })
 })

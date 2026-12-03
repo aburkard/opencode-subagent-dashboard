@@ -4,6 +4,7 @@ export type PanelUiState = {
   expanded: boolean
   openOutput: string | undefined
   scrollTop: number
+  collapsed: Map<string, boolean>
 }
 
 /** The host never drops a deleted session's state, so the cache needs a ceiling to stay bounded. */
@@ -20,7 +21,14 @@ export function panelState(key: string): PanelUiState {
     panelStates.set(key, found)
     return found
   }
-  const created: PanelUiState = { activeOnly: false, finishedOpen: undefined, expanded: false, openOutput: undefined, scrollTop: 0 }
+  const created: PanelUiState = {
+    activeOnly: false,
+    finishedOpen: undefined,
+    expanded: false,
+    openOutput: undefined,
+    scrollTop: 0,
+    collapsed: new Map<string, boolean>(),
+  }
   panelStates.set(key, created)
   if (panelStates.size > MAX_PANEL_STATES) {
     const oldest = panelStates.keys().next()

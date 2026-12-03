@@ -1,10 +1,19 @@
-import { Command, MenuItem, Panel, Plugin, Style, createKeyed, type PanelTab } from "@opencode/plugin/gui"
+import {
+  Command,
+  ComposerPill,
+  MenuItem,
+  Panel,
+  Plugin,
+  Style,
+  type ComposerPillRow,
+  type PanelTab,
+} from "@opencode/plugin/gui"
 import { createEffect, createMemo, createSignal } from "solid-js"
 import { definition } from "./gui/definition.js"
 import { DashboardView } from "./gui/dashboard.js"
 import { forgetPanelState } from "./gui/panel-state.js"
 import { panelCss } from "./gui/css.js"
-import { visibleRows, type AgentStatus } from "./gui/model.js"
+import { resolveRootID, visibleForest, visibleRows, type AgentStatus } from "./gui/model.js"
 
 type Snapshot = { status: AgentStatus; title: string; agent?: string; endedAt?: number; busyAt?: number }
 
@@ -15,12 +24,18 @@ export default Plugin.define({
   ...definition,
   setup(ctx) {
     const key = `${ctx.id}:agents`
-    // The user keeps the panel open: the host stores tabs per session, so a new session would otherwise start closed.
-    // Restored once from the persisted layout after it mounts: before that `ready()` is false and there is no
-    // current session, so a read in `setup` would always start unpinned.
     let pinned = false
+    let keepVisible = false
+    let pendingRevealId: string | undefined
     const pin = () => {
       pinned = true
+      keepVisible = true
+    }
+
+    const onOpenChat = (targetId: string) => {
+      pinned = true
+      keepVisible = true
+      pendingRevealId = targetId
     }
 
     let initialized = false
@@ -30,42 +45,79 @@ export default Plugin.define({
       const current = ctx.sessions.current()
       if (!current) return
       initialized = true
+      const state = ctx.layout.state(key, current)
       pinned =
-        ctx.layout.state(key, current) !== "closed" ||
+        state !== "closed" ||
         ctx.sessions.list().some((session) => ctx.layout.state(key, session) !== "closed")
-      // Pinned but closed in the restored current session: open it once here, so no tab switch is needed after a restart.
-      // `append` keeps the selection and the preview slot: the restore must not steal another panel's tab.
-      if (pinned && ctx.layout.state(key, current) === "closed") {
+      keepVisible = state === "visible"
+      if (pinned && state === "closed") {
         ctx.layout.open(key, current, { tab: "append" })
       }
     })
 
-    // Every routing gives a new session object; reopen the tab if the user pinned it and this session lacks it.
-    createKeyed(
-      () => ctx.sessions.current(),
-      (session) => {
-        if (pinned && ctx.layout.state(key, session) === "closed") {
-          ctx.layout.open(key, session, { tab: "append" })
-        }
-      },
-    )
+    // Track whether the user manually hid/collapsed the side panel while staying on the same session.
+    let trackedKey: string | undefined
+    createEffect(() => {
+      if (!ctx.layout.ready()) return
+      const current = ctx.sessions.current()
+      if (!current || !current.location) return
+      const state = ctx.layout.state(key, current)
+      const switched = current.key !== trackedKey
 
-    // The routed session's rows, computed once per update: the running count and the notification snapshot share it.
+      if (switched) {
+        trackedKey = current.key
+        const wantVisible = keepVisible || pendingRevealId === current.id
+        if (pendingRevealId === current.id) pendingRevealId = undefined
+        if (wantVisible && state !== "visible") {
+          ctx.layout.open(key, current, { tab: "select" })
+          return
+        }
+        if (pinned && state === "closed") {
+          ctx.layout.open(key, current, { tab: "append" })
+        }
+        return
+      }
+
+      // Same session: mirror whether the panel is currently visible (unless a navigation reveal is pending).
+      if (pendingRevealId === current.id) {
+        pendingRevealId = undefined
+        if (state !== "visible") {
+          ctx.layout.open(key, current, { tab: "select" })
+          return
+        }
+      }
+      if (state === "visible") {
+        pinned = true
+        keepVisible = true
+      } else if (state === "active" || state === "closed") {
+        keepVisible = false
+      }
+    })
+
+    // Family subagents of the current chat (climbs up to root so navigating into a subagent keeps notifications working).
     const currentRows = createMemo(() => {
       const current = ctx.sessions.current()
       return current ? visibleRows(current.server.data.session, current) : undefined
     })
 
-    // Running count for the tab title, so a background subagent is visible without the window-bottom strip.
+    // Running count shown on the tab title (all active subagents when in "all" scope, else current family).
     const [running, setRunning] = createSignal(0)
     createEffect(() => {
-      setRunning(currentRows()?.filter((row) => row.status === "running").length ?? 0)
+      const current = ctx.sessions.current()
+      if (!current) {
+        setRunning(0)
+        return
+      }
+      if (ctx.stores.prefs.value.scope === "all") {
+        const forest = visibleForest(current.server.data.session, current)
+        setRunning(forest.filter((row) => !row.ellipsis && row.status === "running").length)
+      } else {
+        setRunning(currentRows()?.filter((row) => !row.ellipsis && row.status === "running").length ?? 0)
+      }
     })
 
-    // Last snapshot of the routed session's rows: a row that reaches a terminal status after another one notifies,
-    // a first sight of a row or a session does not. The old strip owned this; the panel itself is per session now.
     let snapshot = new Map<string, Snapshot>()
-    let route: string | undefined
+    let routeRoot: string | undefined
     createEffect(() => {
       const current = ctx.sessions.current()
       const rows = currentRows()
@@ -82,8 +134,11 @@ export default Plugin.define({
           })
         }
       }
-      const previous = current?.key === route ? snapshot : undefined
-      route = current?.key
+      const nextRoot = current
+        ? `${current.server.id}\n${resolveRootID(current.server.data.session.list(), current.id)}`
+        : undefined
+      const previous = nextRoot && nextRoot === routeRoot ? snapshot : undefined
+      routeRoot = nextRoot
       snapshot = next
       if (!current || !previous) return
       for (const [id, row] of next) {
@@ -94,7 +149,7 @@ export default Plugin.define({
           message: row.agent,
           variant: row.status === "failed" ? "error" : "default",
           session: { server: current.server.id, id },
-          id: `${current.id}:${id}:${row.status}:${row.endedAt ?? row.busyAt ?? 0}`,
+          id: `${nextRoot}:${id}:${row.status}:${row.endedAt ?? row.busyAt ?? 0}`,
         })
       }
     })
@@ -110,11 +165,9 @@ export default Plugin.define({
     }
 
     const panel: Panel = {
-      // The panel id keys the app's stored side width and its narrow-screen mobile view, so a width the user
-      // dragged under the old id is no longer read; the tab id and its `agents` key are unchanged, so stored
-      // tabs and pinning survive.
       id: "agents-side",
       region: "side",
+      width: 340,
       mobile: {
         get title() {
           return ctx.t("panel.title")
@@ -124,16 +177,69 @@ export default Plugin.define({
         icon: "fork",
       },
       list: (input) => (pinned || input.open.includes("agents") ? [tab] : []),
-      render: (props) => <DashboardView session={props.session} />,
+      render: (props) => <DashboardView session={props.session} onOpenChat={onOpenChat} />,
       close: (input) => {
         pinned = false
-        // The panel's view state belongs to a session that no longer shows it: drop it so closing tabs does not leak.
+        keepVisible = false
         forgetPanelState(input.session.key)
       },
     }
 
     ctx.add(Panel, panel)
     ctx.add(Style, panelCss)
+
+    // Subtle composer pill when the current chat has subagents — click to jump straight to any child or open the tree panel.
+    ctx.add(ComposerPill, {
+      id: "subagent-tree",
+      order: 20,
+      show: (input) => {
+        const rows = visibleRows(input.session.server.data.session, input.session).filter((r) => !r.ellipsis)
+        if (rows.length === 0) return undefined
+        const active = rows.filter((r) => r.status === "running").length
+        const attention = rows.some((r) => r.needsAttention)
+        const failed = rows.some((r) => r.status === "failed")
+        const menuRows: ComposerPillRow[] = [
+          ...rows.slice(0, 12).map((r): ComposerPillRow => ({
+            id: r.id,
+            label: `${"  ".repeat(r.depth)}${r.title}`,
+            icon:
+              r.status === "running"
+                ? "status"
+                : r.status === "failed"
+                  ? "circle-x"
+                  : r.status === "succeeded"
+                    ? "circle-check"
+                    : "fork",
+            tone: r.needsAttention
+              ? "warning"
+              : r.status === "failed"
+                ? "danger"
+                : r.status === "succeeded"
+                  ? "success"
+                  : undefined,
+            detail: r.agent,
+            run: () => ctx.tabs.open({ server: input.session.server.id, id: r.id }, { focus: true }),
+          })),
+          {
+            id: "__open_panel",
+            label: ctx.t("pill.openPanel"),
+            icon: "sidebar",
+            run: () => {
+              pin()
+              ctx.layout.open(key, input.session)
+            },
+          },
+        ]
+        return {
+          icon: "fork",
+          label: active > 0 ? ctx.t("pill.running", { count: active }) : ctx.t("pill.subagents", { count: rows.length }),
+          tone: attention ? "warning" : failed ? "danger" : undefined,
+          title: ctx.t("menu.open"),
+          rows: menuRows,
+        }
+      },
+    })
+
     ctx.add(
       MenuItem,
       (): MenuItem => {
@@ -158,7 +264,6 @@ export default Plugin.define({
       (): Command => ({
         id: "open",
         title: ctx.t("command.open"),
-        // Default keybind; the command only opens, so pressing it again is harmless.
         bind: "mod+alt+a",
         section: "navigation",
         slash: { name: "agents" },

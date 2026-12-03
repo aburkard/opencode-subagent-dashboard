@@ -11,6 +11,7 @@ const defaults: PanelUiState = {
   expanded: false,
   openOutput: undefined,
   scrollTop: 0,
+  collapsed: new Map(),
 }
 
 describe("panelState", () => {
